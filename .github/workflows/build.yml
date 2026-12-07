@@ -42,6 +42,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Install Linux native build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libopengl0 libglib2.0-0 libdbus-1-3 \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -49,9 +59,9 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-build.txt
 
-      - name: Validate application icons
+      - name: Validate application icon sources
         run: >-
-          python -c "from pathlib import Path; names=('icon.png','icon.ico','icon.icns'); missing=[n for n in names if not Path(n).is_file() or Path(n).stat().st_size == 0]; print('Icon assets OK' if not missing else 'Missing icon assets: ' + ', '.join(missing)); raise SystemExit(bool(missing))"
+          python -c "from pathlib import Path; names=['icon.png'] + (['icon.ico'] if __import__('os').name == 'nt' else []); missing=[n for n in names if not Path(n).is_file() or Path(n).stat().st_size == 0]; print('Required icon sources OK' if not missing else 'Missing icon sources: ' + ', '.join(missing)); raise SystemExit(bool(missing))"
 
       - name: Install build dependencies
         run: |
@@ -61,7 +71,7 @@ jobs:
       - name: Check dependency imports
         run: |
           python -m pip check
-          python -c "import PySide6.QtCore, PySide6.QtGui, PySide6.QtWidgets, PySide6.QtMultimedia, av, cv2, numpy, cryptography, keyring; print('All application imports OK')"
+          python -c "import PySide6.QtCore, PySide6.QtGui, PySide6.QtWidgets, PySide6.QtMultimedia, av, cv2, numpy, cryptography, keyring, PIL.Image; print('All application imports OK')"
 
       - name: Build onefile executable
         run: python build_onefile.py
@@ -77,7 +87,7 @@ jobs:
           mkdir -p "$package_dir"
           install -m 755 dist/XVRViewer "$package_dir/XVRViewer"
           cp icon.png "$package_dir/"
-          cp README.md LICENSE BUILD_PYINSTALLER.md "$package_dir/"
+          cp README.md LICENSE BUILD_PYINSTALLER.md install-linux-deps-debian-ubuntu.sh "$package_dir/"
           tar -czf "${package_dir}.tar.gz" "$package_dir"
 
       - name: Package Windows artifact
@@ -103,7 +113,7 @@ jobs:
           mkdir -p "$package_dir"
           test -d dist/XVRViewer.app
           ditto dist/XVRViewer.app "$package_dir/XVRViewer.app"
-          cp icon.png icon.icns README.md LICENSE BUILD_PYINSTALLER.md "$package_dir/"
+          cp icon.png README.md LICENSE BUILD_PYINSTALLER.md "$package_dir/"
           ditto -c -k --sequesterRsrc --keepParent "$package_dir" "${package_dir}.zip"
 
       - name: Generate SHA-256 checksum
@@ -123,7 +133,7 @@ jobs:
           retention-days: 30
 
   publish-release:
-    name: Publish GitHub Release
+    name: Prepare draft GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-22.04
@@ -137,7 +147,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Create or update GitHub Release
+      - name: Create or update draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
@@ -152,9 +162,15 @@ jobs:
             exit 1
           fi
           if gh release view "$TAG_NAME" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --draft \
+              --title "XVR Viewer $TAG_NAME" \
+              --repo "$REPOSITORY"
             gh release upload "$TAG_NAME" "${files[@]}" --clobber --repo "$REPOSITORY"
           else
             gh release create "$TAG_NAME" "${files[@]}" \
+              --draft \
+              --verify-tag \
               --title "XVR Viewer $TAG_NAME" \
               --generate-notes \
               --repo "$REPOSITORY"
