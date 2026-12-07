@@ -146,7 +146,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          python -c "from pathlib import Path; import hashlib, os; t=os.environ['TARGET']; files=[p for p in Path('.').glob(f'XVRViewer-{t}.*') if p.suffix in ('.zip','.gz')]; assert len(files)==1, f'Expected one package archive, got {files}'; p=files[0]; Path(str(p)+'.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+chr(10), encoding='utf-8')"
+          python -c "from pathlib import Path; import hashlib, os; t=os.environ['TARGET']; files=[p for p in Path('.').glob(f'XVRViewer-{t}.*') if p.suffix in ('.zip','.gz')]; assert len(files)==1, f'Expected one package archive, got {files}'; p=files[0]; Path(str(p)+'.sha256').write_bytes((hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+chr(10)).encode('ascii'))"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -211,7 +211,16 @@ jobs:
             test -s "release-assets/${archive}"
             test -s "release-assets/${archive}.sha256"
           done
-          (cd release-assets && sha256sum --check *.sha256)
+          # Windows writes text files with CRLF by default. Normalize every
+          # checksum manifest before parsing filenames on the Linux release runner.
+          python - <<'PY_NORMALIZE'
+          from pathlib import Path
+          for manifest in Path("release-assets").glob("*.sha256"):
+              raw = manifest.read_bytes()
+              normalized = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+              manifest.write_bytes(normalized)
+          PY_NORMALIZE
+          (cd release-assets && sha256sum --check --strict *.sha256)
           for archive in "${expected[@]}"; do
             case "$archive" in
               *.zip) unzip -tq "release-assets/${archive}" >/dev/null ;;
