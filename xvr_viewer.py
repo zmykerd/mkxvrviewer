@@ -1,41 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XVR RTSP Viewer
-===============
+XVR Viewer
+==========
 
-Visualizzatore multi-canale RTSP per XVR/NVR, pensato per dispositivi fragili
-(firmware datato, poche risorse):
+Client multi-canale per registratori XVR/NVR con acquisizione RTSP.
 
-* dialog di login (password non salvata per default; opzione cifrata AES-GCM)
-* probe RTSP leggero su singolo socket TCP (una DESCRIBE, +1 autenticata) per
-  validare URL e credenziali SENZA aprire uno stream
-* "Rileva automaticamente": prova i preset uno alla volta (con pausa), si
-  ferma al primo valido e si interrompe se il recorder rifiuta le credenziali
-  o smette di rispondere
-* RTSP forzato su TCP, una sola connessione per canale
-* demux video/audio sulla stessa connessione RTSP (PyAV/FFmpeg)
-* audio simultaneo delle telecamere con mute individuale per canale
-* avvio dei canali scaglionato e riconnessione con backoff esponenziale
-* decoding fuori dal thread GUI; GUI e audio output restano nel thread Qt
+Funzionalità principali:
+- autenticazione RTSP con verifica preventiva delle credenziali;
+- rilevamento sequenziale dei template URL supportati dal dispositivo;
+- acquisizione video e audio sulla stessa sessione RTSP per canale;
+- visualizzazione multi-camera, zoom digitale, panoramica e fullscreen;
+- controllo audio indipendente per ciascun canale;
+- riconnessione automatica con backoff esponenziale;
+- persistenza opzionale delle credenziali mediante cifratura autenticata.
 
-Dipendenze:
+Dipendenze e avvio:
     python -m pip install -r requirements-build.txt
-    (usa la variante *headless*: opencv-python incorpora plugin Qt che
-     confliggono con PySide6 su Linux)
-    Debian/Ubuntu, se Qt segnala "xcb-cursor0": sudo apt install libxcb-cursor0
+    python xvr_viewer.py
 
-Uso:
-    python3 xvr_viewer.py
+OpenCV deve utilizzare la distribuzione headless per evitare conflitti tra i
+plugin Qt inclusi in OpenCV e il runtime PySide6. Su Debian/Ubuntu, il plugin
+QPA xcb richiede il pacchetto di sistema libxcb-cursor0 quando si usa X11.
 
-Build onefile (eseguire SU ciascun sistema operativo):
-    python -m pip install -r requirements-build.txt
+Build PyInstaller onefile (da eseguire nativamente su ogni piattaforma):
     python build_onefile.py
-    (richiede icon.png; su Windows anche icon.ico; su macOS anche icon.icns)
 
-PyInstaller raccoglie i plugin Qt tramite i suoi hook ufficiali. Non impostare
-QT_PLUGIN_PATH / QT_QPA_PLATFORM_PLUGIN_PATH manualmente: i percorsi interni
-al bundle vengono configurati dai runtime hook di PyInstaller.
+Asset richiesti nella directory del progetto: icon.png; icon.ico su Windows;
+icon.icns su macOS. PyInstaller raccoglie i plugin Qt tramite i propri hook.
+Non sovrascrivere QT_PLUGIN_PATH o QT_QPA_PLATFORM_PLUGIN_PATH: i runtime
+hook configurano i percorsi relativi al bundle.
 """
 from __future__ import annotations
 
@@ -60,8 +54,8 @@ import uuid
 from dataclasses import dataclass, field, replace
 from urllib.parse import quote
 
-# Il portachiavi OS è il metodo preferito; il fallback locale usa PBKDF2 + AES-GCM.
-# keyring è facoltativo: se non è disponibile, la casella resta utilizzabile.
+# Il portachiavi nativo è il backend primario; il fallback locale usa PBKDF2 e AES-GCM.
+# L'assenza di keyring non disabilita la funzione di memorizzazione.
 try:
     import keyring as _keyring  # noqa: E402
 except Exception:  # noqa: BLE001
@@ -80,8 +74,8 @@ except Exception:  # noqa: BLE001
     HKDF = None  # type: ignore[assignment,misc]
     hashes = None  # type: ignore[assignment,misc]
 
-# Riduce i log non essenziali dei backend video; i log dell'applicazione
-# restano su console/file. PyAV passa le opzioni FFmpeg direttamente ad av.open.
+# Limita la diagnostica dei backend multimediali senza modificare il logging applicativo.
+# Le opzioni FFmpeg della sessione RTSP vengono passate a PyAV tramite av.open().
 os.environ["OPENCV_LOG_LEVEL"] = "ERROR"
 os.environ["OPENCV_VIDEOIO_DEBUG"] = "0"
 
@@ -97,12 +91,12 @@ from PySide6.QtWidgets import (  # noqa: E402
     QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox, QToolButton, QVBoxLayout, QWidget,
 )
 
-# OpenCV usa livelli numerici stabili tra le versioni (ERROR = 2).
+# Imposta il livello ERROR del backend Video I/O di OpenCV.
 try:
     cv2.setLogLevel(2)
 except Exception:
     pass
-# FFmpeg tramite PyAV: lascia passare solo errori fatali del decoder.
+# Limita il log FFmpeg ai messaggi fatali.
 try:
     av.logging.set_level(av.logging.FATAL)
 except Exception:
@@ -112,12 +106,12 @@ log = logging.getLogger("xvr-viewer")
 
 OPEN_TIMEOUT_MS = 10000
 READ_TIMEOUT_MS = 8000
-START_STAGGER_MS = 150           # avvio rapido, con breve respiro tra i canali
+START_STAGGER_MS = 150           # intervallo tra l'avvio dei worker RTSP
 BACKOFF_MIN, BACKOFF_MAX = 2.0, 60.0
-SWEEP_GAP_S = 1.5               # pausa tra due candidati dello sweep
+SWEEP_GAP_S = 1.5               # intervallo tra i tentativi del rilevamento preset
 STATUS_LIVE = "LIVE"
 
-# Incolla qui dentro la tua stringa Base64 dell'icona PNG
+# Risorsa PNG incorporata utilizzata come fallback dell'asset esterno.
 ICON_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAABFE0lEQVR42sW9eaxtWX7X91lr7emM"
     "d75vrqqu8VWZrm6XcbeNB8lWYowhCRgZEZSQBAQGJQgpiRIpiaIKiMSRIoVIKBIiMVYSKQkCkggI"
@@ -434,15 +428,13 @@ ICON_B64 = (
 )
 
 
-# Template del *path* RTSP. Placeholder:
-# {hs}   -> (ch-1)*10 + sub  (Comelit/Herospeed XVR: CH1=/0,/1, CH2=/10,/11, ...)
-# {ch}   -> canale 1-based
-# {ch0}  -> canale 0-based
-# {sub}  -> 0=main, 1=sub
-# {stream}     -> "main" / "sub"
-# {streamlong} -> "main" / "substream"
-# {hik}  -> ch*100+1+sub
-# {user}, {pw}
+# Template del percorso RTSP. Variabili disponibili:
+# {hs}: indice stream Herospeed, calcolato come (canale - 1) * 10 + substream.
+# {ch}: numero canale a base 1; {ch0}: numero canale a base 0.
+# {sub}: 0 per mainstream, 1 per substream.
+# {stream}: "main" o "sub"; {streamlong}: "main" o "substream".
+# {hik}: identificativo stream Hikvision, calcolato come canale * 100 + 1 + substream.
+# {user} e {pw}: credenziali utilizzate nella composizione del percorso.
 PRESETS: dict[str, str] = {
     "Comelit / Herospeed XVR (/0, /10, /20...)": "/{hs}",
     "Comelit / Herospeed IP (/ip1/0...)": "/ip{ch}/{sub}",
@@ -469,7 +461,7 @@ class Settings:
     host: str
     port: int
     user: str
-    password: str = field(repr=False)   # mai nei log
+    password: str = field(repr=False)   # esclusa dalla rappresentazione del dataclass
     template: str
     channels: int
 
@@ -510,7 +502,7 @@ def safe_url(s: Settings, ch: int, sub: int) -> str:
 class ProbeResult:
     ok: bool
     message: str
-    kind: str = "other"     # ok | not_found | auth_rejected | net | other
+    kind: str = "other"     # classificazione dell'esito del probe
 
 
 def _md5(text: str) -> str:
@@ -683,10 +675,9 @@ def sweep_presets(s: Settings, stop: threading.Event, progress=None,
 
 
 def app_icon() -> QIcon:
-    """Load the repository icon asset, with the original embedded icon as fallback."""
-    # PyInstaller --onefile extracts bundled data under sys._MEIPASS. When run
-    # from source, load icon.png beside this script. ICON_B64 remains intact
-    # and is retained as a fallback if the external asset is unavailable.
+    """Carica l'asset PNG del progetto, usando l'icona incorporata come fallback."""
+    # In modalità onefile gli asset sono estratti in sys._MEIPASS; in esecuzione
+    # sorgente vengono cercati accanto al modulo. ICON_B64 fornisce il fallback.
     bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     png_path = bundle_root / "icon.png"
     if png_path.is_file():
@@ -705,7 +696,7 @@ def app_icon() -> QIcon:
 
 
 # --------------------------------------------------------------------------- #
-# Audio: output Qt condiviso per canale, input demuxato dalla connessione RTSP
+# Pipeline audio: demux RTSP per canale e riproduzione tramite Qt Multimedia.
 # --------------------------------------------------------------------------- #
 class AudioQueueDevice(QIODevice):
     """Coda PCM thread-safe letta da QAudioSink; overflow taglia i campioni vecchi."""
@@ -903,7 +894,7 @@ class AudioOutputManager(QObject):
 
 
 # --------------------------------------------------------------------------- #
-# Thread di acquisizione: una sola sessione RTSP porta video e audio
+# Worker RTSP: acquisizione e demux video/audio in thread dedicato.
 # --------------------------------------------------------------------------- #
 class StreamWorker(QThread):
     """Una connessione RTSP per canale; demuxa video e audio fuori dalla GUI."""
@@ -914,7 +905,7 @@ class StreamWorker(QThread):
     def __init__(self, idx: int, url: str, audio_spec=None, parent=None):
         super().__init__(parent)
         self.idx = idx
-        self._url = url  # contiene credenziali: mai loggare
+        self._url = url  # URL autenticato: non registrare nei log
         self._audio_spec = dict(audio_spec) if audio_spec else None
         self._halt = threading.Event()
         self._lock = threading.Lock()
@@ -1000,8 +991,8 @@ class StreamWorker(QThread):
                     if self._halt.is_set():
                         break
                     stream_type = packet.stream.type
-                    # Quando un canale è mutato, continuiamo a demuxare la sessione
-                    # ma evitiamo il costo della decodifica dei pacchetti audio.
+                    # Il demux prosegue sulla sessione condivisa; la decodifica audio è sospesa
+                    # quando il canale è in mute.
                     if stream_type == "audio" and (resampler is None or not self._is_audio_enabled()):
                         continue
                     try:
@@ -1407,7 +1398,7 @@ class VideoTile(QLabel):
 
 
 # --------------------------------------------------------------------------- #
-# Password salvata: portachiavi OS preferito, fallback cifrato legato al device
+# Persistenza delle credenziali: portachiavi nativo e fallback cifrato locale.
 # --------------------------------------------------------------------------- #
 PASSWORD_FILENAME = ".pass.txt"
 PASSWORD_FORMAT_V1 = "xvr-viewer-password-v1"
@@ -1420,11 +1411,11 @@ MACHINE_KDF_ITERATIONS = 600_000
 
 
 class PasswordStoreError(RuntimeError):
-    """Errore sicuro e presentabile durante il salvataggio delle credenziali."""
+    """Eccezione generata in caso di errore nella persistenza delle credenziali."""
 
 
 def _application_directory() -> Path:
-    """Cartella dello script/eseguibile; su macOS accanto al bundle .app."""
+    """Restituisce la directory di distribuzione dello script o dell'applicazione."""
     if getattr(sys, "frozen", False):
         executable = Path(sys.executable).absolute()
         for parent in executable.parents:
@@ -1539,7 +1530,7 @@ def _machine_identifier() -> bytes:
         log.debug("Identificatore macchina primario non disponibile: %s", type(exc).__name__)
 
     if not identifier:
-        # Ripiego portabile: meno robusto, ma stabile per la maggior parte dei PC.
+        # Fallback basato sull'identità locale del sistema e su una KDF con salt.
         try:
             mac = f"{uuid.getnode():012x}"
         except Exception:
@@ -1570,7 +1561,7 @@ def _derive_password_file_key(master_key: bytes, salt: bytes) -> bytes:
 
 
 def _derive_machine_fallback_key(salt: bytes) -> bytes:
-    """KDF lenta con salt; il fattore macchina rende il file non portabile su altri PC."""
+    """Deriva una chiave con salt casuale e un fattore specifico del sistema locale."""
     if len(salt) != 16:
         raise PasswordStoreError("Salt macchina non valido.")
     return hashlib.pbkdf2_hmac(
@@ -1660,7 +1651,7 @@ def _load_saved_password(host: str, port: int, user: str) -> tuple[str | None, s
 
 
 def _save_password_file(host: str, port: int, user: str, password: str) -> tuple[Path, str]:
-    """Scrive solo ciphertext: preferisce il vault OS, altrimenti PBKDF2 legato al PC."""
+    """Memorizza il ciphertext usando il vault nativo o il fallback PBKDF2 locale."""
     if AESGCM is None:
         raise PasswordStoreError("Il pacchetto cryptography è necessario per cifrare .pass.txt.")
 
@@ -1670,7 +1661,7 @@ def _save_password_file(host: str, port: int, user: str, password: str) -> tuple
     key_method = "PBKDF2-HMAC-SHA256"
     iterations = MACHINE_KDF_ITERATIONS
 
-    # Preferisce il portachiavi nativo, ma non rende la casella dipendente da keyring.
+    # Il portachiavi nativo è prioritario; il fallback mantiene disponibile il salvataggio.
     if _keyring is not None and HKDF is not None and hashes is not None:
         try:
             master_key = _get_password_master_key(create=True)
@@ -1732,7 +1723,7 @@ def _save_password_file(host: str, port: int, user: str, password: str) -> tuple
 
 
 def _remove_password_file() -> None:
-    """Elimina blob e chiave OS residua, se presente."""
+    """Elimina il file cifrato e l'eventuale voce associata nel portachiavi."""
     path = _password_file_path()
     try:
         path.unlink(missing_ok=True)
@@ -1751,7 +1742,7 @@ class LoginDialog(QDialog):
         super().__init__()
         self.setWindowTitle("XVR Viewer - Accesso")
         self.setMinimumWidth(520)
-        self._cfg = QSettings("xvr-viewer", "xvr-viewer")   # nessuna password in QSettings
+        self._cfg = QSettings("xvr-viewer", "xvr-viewer")   # memorizza solo parametri non sensibili
         self._probe: ProbeThread | None = None
         self._sweep: SweepThread | None = None
 
@@ -1875,8 +1866,8 @@ class LoginDialog(QDialog):
         self.port.valueChanged.connect(self._on_saved_target_changed)
 
     def _on_saved_target_changed(self, *_args) -> None:
-        # Una password ripristinata automaticamente è associata a host/porta/utente.
-        # Se la destinazione cambia, non riutilizzarla silenziosamente.
+        # Le credenziali ripristinate sono vincolate a host, porta e utente.
+        # Una variazione della destinazione richiede una nuova immissione.
         if self._saved_password_loaded:
             self._saved_password_loaded = False
             self.password.clear()
@@ -2029,7 +2020,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self._grid = grid
 
-        # Orologio locale sempre visibile, anche durante l'isolamento a schermo intero.
+        # L'orologio rimane visibile anche nella modalità di visualizzazione singola.
         self._clock_label = QLabel(central)
         self._clock_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._clock_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2071,7 +2062,7 @@ class MainWindow(QMainWindow):
         self.stream_combo = QComboBox()
         self.stream_combo.addItem("Mainstream", 0)
         self.stream_combo.addItem("Substream", 1)
-        self.stream_combo.setCurrentIndex(0)  # 4 flussi HD come impostazione iniziale
+        self.stream_combo.setCurrentIndex(0)  # Mainstream predefinito
         tb.addWidget(self.stream_combo)
         self.stream_combo.currentIndexChanged.connect(self._restart)
 
@@ -2152,8 +2143,8 @@ class MainWindow(QMainWindow):
         for worker in self._workers:
             worker.request_stop()
 
-        # Open/read hanno timeout espliciti: attendiamo la chiusura cooperativa
-        # evitando QThread.terminate(), che può lasciare mutex/FFmpeg in stato corrotto.
+        # La terminazione è cooperativa: i timeout di I/O delimitano l'attesa e
+        # si evita terminate(), che potrebbe interrompere FFmpeg in una sezione critica.
         wait_ms = OPEN_TIMEOUT_MS + READ_TIMEOUT_MS + 3000
         for worker in self._workers:
             if worker.isRunning() and not worker.wait(wait_ms):
@@ -2216,7 +2207,7 @@ class MainWindow(QMainWindow):
                 tile.show_frame(frame, seq)
 
     def _update_clock(self) -> None:
-        # Usa il fuso orario locale configurato sul sistema Linux.
+        # Converte l'ora di sistema nel fuso orario locale configurato sul dispositivo.
         self._clock_label.setText(datetime.datetime.now().astimezone().strftime("%d/%m/%Y  %H:%M:%S"))
         self._position_clock()
 
@@ -2239,15 +2230,14 @@ class MainWindow(QMainWindow):
         if idx < 0 or idx >= len(self._tiles):
             return
         if self._focus is not None:
-            # Secondo doppio click: esci dopo il completamento dell'evento Qt.
+            # La transizione viene differita fino al completamento dell'evento Qt corrente.
             QTimer.singleShot(0, lambda: self._exit_focus(force_normal=False))
             return
 
-        # Memorizza lo stato prima di entrare nel fullscreen automatico.
+        # Conserva lo stato fullscreen precedente alla modalità di focus.
         self._focus_was_fullscreen = self.isFullScreen()
         self._focus = idx
-        # Rimuovi le quattro celle originali e fai span della camera selezionata
-        # sull'intera griglia: il semplice hide lascerebbe vuoti i tre riquadri.
+        # Rimuove le tile dalla griglia e assegna alla tile selezionata l'intera area.
         for tile in self._tiles:
             self._grid.removeWidget(tile)
             tile.setVisible(tile.idx == idx)
@@ -2260,8 +2250,8 @@ class MainWindow(QMainWindow):
         self._tiles[idx].setFocus(Qt.FocusReason.MouseFocusReason)
         self._tiles[idx].updateGeometry()
 
-        # Rimanda la richiesta al giro eventi successivo: su Wayland il WM deve
-        # prima completare il doppio click e il layout deve espandere il tile.
+        # Differisce la richiesta di fullscreen per consentire al window manager
+        # e al layout di completare la transizione avviata dal doppio click.
         QTimer.singleShot(0, self._request_focus_fullscreen)
 
     def _request_focus_fullscreen(self) -> None:
@@ -2269,12 +2259,12 @@ class MainWindow(QMainWindow):
             return
         self._grid.invalidate()
         self._grid.activate()
-        self.showFullScreen()  # richiesta esplicita, anche se il WM è in transizione
+        self.showFullScreen()  # applica il fullscreen dopo l'aggiornamento del layout
         self._tiles[self._focus].updateGeometry()
         self._position_clock()
 
     def _exit_focus(self, force_normal: bool) -> None:
-        # Ripristina la disposizione originale dopo aver tolto la tile espansa.
+        # Ripristina geometria, visibilità e ordine delle tile della griglia.
         for tile in self._tiles:
             self._grid.removeWidget(tile)
             tile.reset_zoom()
@@ -2356,7 +2346,7 @@ def _configure_logging() -> Path | None:
             log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
         ))
     except (OSError, RuntimeError) as exc:
-        # Il programma deve poter partire anche su profili non scrivibili.
+        # L'assenza di una directory log scrivibile non deve impedire l'avvio.
         if sys.stderr is not None:
             print(f"Impossibile inizializzare il file di log: {exc}", file=sys.stderr)
 
@@ -2381,8 +2371,8 @@ def main() -> int:
     if log_file:
         log.info("File log: %s", log_file)
 
-    # Non impostare manualmente i percorsi Qt: in una build PyInstaller i suoi
-    # runtime hook configurano le directory Qt/plugins specifiche della piattaforma.
+    # I runtime hook di PyInstaller configurano i percorsi Qt e i plugin della
+    # piattaforma; non impostare QT_PLUGIN_PATH o QT_QPA_PLATFORM_PLUGIN_PATH.
     app = QApplication(sys.argv)
     app.setApplicationName("XVR Viewer")
     app.setOrganizationName("XVR Viewer")
@@ -2402,7 +2392,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    # Utile se in futuro viene aggiunto multiprocessing; innocuo nell'uso attuale.
+    # Inizializza il supporto multiprocessing nelle build frozen.
     from multiprocessing import freeze_support
     freeze_support()
     sys.exit(main())
