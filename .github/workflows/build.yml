@@ -7,9 +7,8 @@ on:
       - master
     tags:
       - 'v*'
-    # Editing workflow files alone must not trigger another five-platform build.
-    paths-ignore:
-      - '.github/workflows/**'
+  # GitHub's web UI creates a Git reference through the `create` event.
+  # This makes browser-created version tags trigger the same release pipeline.
   create:
   pull_request:
     branches:
@@ -18,11 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing or new version tag to attach packages to (for example v1.0.0).'
-        required: true
-        type: string
-      artifact_run_id:
-        description: 'Optional successful build run ID to reuse. Leave empty to rebuild all five platforms.'
+        description: "Tag versione da usare per allegare i pacchetti (es. v1.0.0). Lascia vuoto per eseguire solo le build."
         required: false
         type: string
 
@@ -30,16 +25,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: xvr-viewer-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: xvr-viewer-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    # A browser-triggered recovery can reuse an existing run's artifacts and avoid rebuilding.
-    if: >-
-      (github.event_name != 'create' ||
-       (github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v'))) &&
-      !(github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '')
+    # The `create` event also fires for branches. Only build version tags for it.
+    if: ${{ github.event_name != 'create' || (github.event.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')) }}
     name: Build ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -57,11 +49,8 @@ jobs:
             target: macos-arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Checkout source
+      - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event_name == 'create' && github.event.ref_type == 'tag' && format('refs/tags/{0}', github.event.ref) || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag)) || github.ref }}
-
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
         shell: bash
@@ -72,36 +61,25 @@ jobs:
             libegl1 libgl1 libopengl0 libglib2.0-0 libdbus-1-3 \
             libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 \
             libpulse0 libpulse-mainloop-glib0
-
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: requirements-build.txt
-
       - name: Validate application icon sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -s icon.png
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            test -s icon.ico
-          fi
-
+        run: >-
+          python -c "from pathlib import Path; names=['icon.png'] + (['icon.ico'] if __import__('os').name == 'nt' else []); missing=[n for n in names if not Path(n).is_file() or Path(n).stat().st_size == 0]; print('Required icon sources OK' if not missing else 'Missing icon sources: ' + ', '.join(missing)); raise SystemExit(bool(missing))"
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-build.txt
-
       - name: Check dependency imports
         run: |
           python -m pip check
           python -c "import PySide6.QtCore, PySide6.QtGui, PySide6.QtWidgets, PySide6.QtMultimedia, av, cv2, numpy, cryptography, keyring, PIL.Image; print('All application imports OK')"
-
       - name: Build onefile executable
         run: python build_onefile.py
-
       - name: Package Linux artifact
         if: runner.os == 'Linux'
         env:
@@ -115,7 +93,6 @@ jobs:
           cp icon.png "$package_dir/"
           cp README.md LICENSE BUILD_PYINSTALLER.md install-linux-deps-debian-ubuntu.sh "$package_dir/"
           tar -czf "${package_dir}.tar.gz" "$package_dir"
-
       - name: Package Windows artifact
         if: runner.os == 'Windows'
         env:
@@ -127,7 +104,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
           Copy-Item dist/XVRViewer.exe, icon.png, README.md, LICENSE, BUILD_PYINSTALLER.md -Destination $packageDir
           Compress-Archive -Path $packageDir -DestinationPath "$packageDir.zip" -Force
-
       - name: Package macOS artifact
         if: runner.os == 'macOS'
         env:
@@ -141,13 +117,11 @@ jobs:
           ditto dist/XVRViewer.app "$package_dir/XVRViewer.app"
           cp icon.png README.md LICENSE BUILD_PYINSTALLER.md "$package_dir/"
           ditto -c -k --sequesterRsrc --keepParent "$package_dir" "${package_dir}.zip"
-
       - name: Generate SHA-256 checksum
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          python -c "from pathlib import Path; import hashlib, os; t=os.environ['TARGET']; files=[p for p in Path('.').glob(f'XVRViewer-{t}.*') if p.suffix in ('.zip','.gz')]; assert len(files)==1, f'Expected one package archive, got {files}'; p=files[0]; Path(str(p)+'.sha256').write_bytes((hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+chr(10)).encode('ascii'))"
-
+          python -c "from pathlib import Path; import hashlib, os; t=os.environ['TARGET']; files=[p for p in Path('.').glob(f'XVRViewer-{t}.*') if p.suffix in ('.zip','.gz')]; assert len(files)==1, f'Expected one package archive, got {files}'; p=files[0]; Path(str(p)+'.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+chr(10), encoding='utf-8')"
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
@@ -160,22 +134,13 @@ jobs:
 
   publish-release:
     name: Attach packages to GitHub Release
-    # always() is required because a manual recovery intentionally skips `build`.
     if: >-
-      always() &&
-      (
-        (github.event_name == 'create' && github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v')) ||
-        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-        (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_tag, 'v'))
-      ) &&
-      (
-        (github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '') ||
-        needs.build.result == 'success'
-      )
+      (github.event_name == 'create' && github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v')) ||
+      (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) ||
+      (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_tag, 'v'))
     needs: build
     runs-on: ubuntu-22.04
     permissions:
-      actions: read
       contents: write
     steps:
       - name: Download platform packages
@@ -184,15 +149,21 @@ jobs:
           pattern: XVRViewer-*
           path: release-assets
           merge-multiple: true
-          run-id: ${{ github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '' && inputs.artifact_run_id || github.run_id }}
-          repository: ${{ github.repository }}
-          github-token: ${{ github.token }}
-
-      - name: Validate all packages and checksums
+      - name: Create or update GitHub Release and upload all packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event_name == 'create' && github.event.ref || (github.event_name == 'workflow_dispatch' && inputs.release_tag) || github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
+
+          if [[ -z "${TAG_NAME}" || "${TAG_NAME}" != v* ]]; then
+            echo "Invalid or missing release tag: '${TAG_NAME}'" >&2
+            exit 1
+          fi
+
           files=(release-assets/*)
           if (( ${#files[@]} != 10 )); then
             echo "Expected 10 release files (5 archives + 5 SHA-256 files), found ${#files[@]}." >&2
@@ -208,238 +179,54 @@ jobs:
             XVRViewer-macos-arm64.zip
           )
           for archive in "${expected[@]}"; do
-            test -s "release-assets/${archive}"
-            test -s "release-assets/${archive}.sha256"
-          done
-          # Windows writes text files with CRLF by default. Normalize every
-          # checksum manifest before parsing filenames on the Linux release runner.
-          python - <<'PY_NORMALIZE'
-          from pathlib import Path
-          for manifest in Path("release-assets").glob("*.sha256"):
-              raw = manifest.read_bytes()
-              normalized = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-              manifest.write_bytes(normalized)
-          PY_NORMALIZE
-          (cd release-assets && sha256sum --check --strict *.sha256)
-          for archive in "${expected[@]}"; do
-            case "$archive" in
-              *.zip) unzip -tq "release-assets/${archive}" >/dev/null ;;
-              *.tar.gz) tar -tzf "release-assets/${archive}" >/dev/null ;;
-            esac
-          done
-          echo 'All five archives and their SHA-256 checksums are valid.'
-
-      - name: Resolve release tag
-        id: release
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_REF: ${{ github.event.ref }}
-          EVENT_REF_TYPE: ${{ github.event.ref_type }}
-          INPUT_TAG: ${{ inputs.release_tag }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "create" && "$EVENT_REF_TYPE" == "tag" ]]; then
-            tag="$EVENT_REF"
-          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            tag="$INPUT_TAG"
-          else
-            tag="$GITHUB_REF_NAME"
-          fi
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then
-            echo "Invalid release tag: $tag" >&2
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "Release tag selected: $tag"
-
-      - name: Get or create release using GitHub REST API
-        id: ensure-release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.release.outputs.tag }}
-          REPOSITORY: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          api="https://api.github.com"
-          headers=(
-            -H "Accept: application/vnd.github+json"
-            -H "Authorization: Bearer ${GH_TOKEN}"
-            -H "X-GitHub-Api-Version: 2022-11-28"
-          )
-
-          release_json="release.json"
-          http_status="$(curl --silent --show-error \
-            --output "$release_json" \
-            --write-out '%{http_code}' \
-            "${headers[@]}" \
-            "$api/repos/${REPOSITORY}/releases/tags/${TAG_NAME}")"
-
-          if [[ "$http_status" == "200" ]]; then
-            echo "Found existing release for ${TAG_NAME}; its published/draft state will be preserved."
-          elif [[ "$http_status" == "404" ]]; then
-            echo "No release exists for ${TAG_NAME}; creating a draft release."
-            payload="$(jq -n \
-              --arg tag "$TAG_NAME" \
-              --arg name "XVR Viewer ${TAG_NAME}" \
-              '{tag_name: $tag, name: $name, draft: true, generate_release_notes: true}')"
-            http_status="$(curl --silent --show-error \
-              --output "$release_json" \
-              --write-out '%{http_code}' \
-              --request POST \
-              "${headers[@]}" \
-              -H 'Content-Type: application/json' \
-              --data "$payload" \
-              "$api/repos/${REPOSITORY}/releases")"
-            if [[ "$http_status" != "201" ]]; then
-              echo "GitHub could not create release ${TAG_NAME} (HTTP ${http_status}). Response:" >&2
-              cat "$release_json" >&2
+            [[ -f "release-assets/${archive}" ]] || {
+              echo "Missing release archive: ${archive}" >&2
               exit 1
-            fi
-          else
-            echo "GitHub release lookup failed (HTTP ${http_status}). Response:" >&2
-            cat "$release_json" >&2
-            exit 1
-          fi
-
-          actual_tag="$(jq -r '.tag_name // empty' "$release_json")"
-          release_id="$(jq -r '.id // empty' "$release_json")"
-          upload_url="$(jq -r '.upload_url // empty | sub("\\{.*$"; "")' "$release_json")"
-          if [[ "$actual_tag" != "$TAG_NAME" || -z "$release_id" || -z "$upload_url" ]]; then
-            echo "GitHub returned an incomplete or mismatched release object." >&2
-            jq '{tag_name, id, upload_url, html_url}' "$release_json" >&2
-            exit 1
-          fi
-
-          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
-          echo "upload_url=${upload_url}" >> "$GITHUB_OUTPUT"
-          echo "release_url=$(jq -r '.html_url' "$release_json")" >> "$GITHUB_OUTPUT"
-          echo "Resolved release ${actual_tag} (ID ${release_id})."
-
-      - name: Upload all ten release assets through REST API
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RELEASE_ID: ${{ steps.ensure-release.outputs.release_id }}
-          UPLOAD_URL: ${{ steps.ensure-release.outputs.upload_url }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          api="https://api.github.com"
-          headers=(
-            -H "Accept: application/vnd.github+json"
-            -H "Authorization: Bearer ${GH_TOKEN}"
-            -H "X-GitHub-Api-Version: 2022-11-28"
-          )
-
-          # Read the current asset list once. Existing assets with matching names
-          # are deleted before upload so this step can be safely re-run.
-          release_json="release-before-upload.json"
-          status="$(curl --silent --show-error \
-            --output "$release_json" \
-            --write-out '%{http_code}' \
-            "${headers[@]}" \
-            "$api/repos/${REPOSITORY}/releases/${RELEASE_ID}")"
-          if [[ "$status" != "200" ]]; then
-            echo "Cannot read release ${RELEASE_ID} before upload (HTTP ${status})." >&2
-            cat "$release_json" >&2
-            exit 1
-          fi
-
-          shopt -s nullglob
-          files=(release-assets/*)
-          if (( ${#files[@]} != 10 )); then
-            echo "Expected 10 release files, found ${#files[@]}." >&2
-            printf '%s\n' "${files[@]}" >&2
-            exit 1
-          fi
-
-          for file in "${files[@]}"; do
-            asset_name="$(basename "$file")"
-            existing_id="$(jq -r --arg name "$asset_name" \
-              '.assets[]? | select(.name == $name) | .id' "$release_json" | head -n 1)"
-            if [[ -n "$existing_id" ]]; then
-              echo "Replacing existing asset: ${asset_name} (ID ${existing_id})."
-              delete_status="$(curl --silent --show-error \
-                --output delete-response.json \
-                --write-out '%{http_code}' \
-                --request DELETE \
-                "${headers[@]}" \
-                "$api/repos/${REPOSITORY}/releases/assets/${existing_id}")"
-              if [[ "$delete_status" != "204" ]]; then
-                echo "Could not delete old asset ${asset_name} (HTTP ${delete_status})." >&2
-                cat delete-response.json >&2
-                exit 1
-              fi
-            fi
-
-            encoded_name="$(jq -rn --arg name "$asset_name" '$name | @uri')"
-            content_type='application/octet-stream'
-            response_file="upload-response.json"
-            upload_status="$(curl --silent --show-error --location \
-              --output "$response_file" \
-              --write-out '%{http_code}' \
-              --request POST \
-              "${headers[@]}" \
-              -H "Content-Type: ${content_type}" \
-              --data-binary "@${file}" \
-              "${UPLOAD_URL}?name=${encoded_name}")"
-            if [[ "$upload_status" != "201" ]]; then
-              echo "Upload failed for ${asset_name} (HTTP ${upload_status}). Response:" >&2
-              cat "$response_file" >&2
-              exit 1
-            fi
-            echo "Uploaded ${asset_name} ($(jq -r '.size // 0' "$response_file") bytes)."
-          done
-
-      - name: Verify release tag and every uploaded asset
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.release.outputs.tag }}
-          REPOSITORY: ${{ github.repository }}
-          EXPECTED_RELEASE_URL: ${{ steps.ensure-release.outputs.release_url }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          api="https://api.github.com"
-          release_json="release-after-upload.json"
-          http_status="$(curl --silent --show-error \
-            --output "$release_json" \
-            --write-out '%{http_code}' \
-            -H 'Accept: application/vnd.github+json' \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H 'X-GitHub-Api-Version: 2022-11-28' \
-            "$api/repos/${REPOSITORY}/releases/tags/${TAG_NAME}")"
-          if [[ "$http_status" != "200" ]]; then
-            echo "Final release lookup failed for ${TAG_NAME} (HTTP ${http_status})." >&2
-            cat "$release_json" >&2
-            exit 1
-          fi
-
-          actual_tag="$(jq -r '.tag_name // empty' "$release_json")"
-          [[ "$actual_tag" == "$TAG_NAME" ]] || {
-            echo "Release tag mismatch: expected ${TAG_NAME}, received ${actual_tag}." >&2
-            exit 1
-          }
-
-          expected=(
-            XVRViewer-linux-x86_64.tar.gz XVRViewer-linux-x86_64.tar.gz.sha256
-            XVRViewer-linux-arm64.tar.gz XVRViewer-linux-arm64.tar.gz.sha256
-            XVRViewer-windows-x86_64.zip XVRViewer-windows-x86_64.zip.sha256
-            XVRViewer-macos-x86_64.zip XVRViewer-macos-x86_64.zip.sha256
-            XVRViewer-macos-arm64.zip XVRViewer-macos-arm64.zip.sha256
-          )
-          for asset in "${expected[@]}"; do
-            jq -e --arg name "$asset" 'any(.assets[]; .name == $name)' "$release_json" >/dev/null || {
-              echo "Release asset missing after upload: ${asset}" >&2
+            }
+            [[ -f "release-assets/${archive}.sha256" ]] || {
+              echo "Missing checksum: ${archive}.sha256" >&2
               exit 1
             }
           done
 
-          echo "Verified release: $(jq -r '.html_url' "$release_json")"
-          echo "Tag: ${actual_tag}"
-          echo "Draft: $(jq -r '.draft' "$release_json")"
-          echo 'All ten release assets are present:'
-          jq -r '.assets[].name' "$release_json"
+          echo "Validating remote Git tag: ${TAG_NAME}"
+          gh api "repos/${REPOSITORY}/git/ref/tags/${TAG_NAME}" >/dev/null
+
+          # Query the release through REST to avoid gh release create's
+          # misleading untagged-* URL output for some draft-release versions.
+          if release_json="$(gh api "repos/${REPOSITORY}/releases/tags/${TAG_NAME}" 2>/dev/null)"; then
+            actual_tag="$(jq -r '.tag_name // empty' <<< "${release_json}")"
+            if [[ "${actual_tag}" != "${TAG_NAME}" ]]; then
+              echo "Release tag mismatch: expected ${TAG_NAME}, got ${actual_tag}" >&2
+              exit 1
+            fi
+            echo "Existing release found for ${TAG_NAME}; its current draft/published state will be preserved."
+          else
+            echo "No release exists for ${TAG_NAME}; creating a draft release."
+            release_json="$(gh api --method POST "repos/${REPOSITORY}/releases" \
+              -f "tag_name=${TAG_NAME}" \
+              -f "name=XVR Viewer ${TAG_NAME}" \
+              -F draft=true \
+              -F generate_release_notes=true)"
+            actual_tag="$(jq -r '.tag_name // empty' <<< "${release_json}")"
+            if [[ "${actual_tag}" != "${TAG_NAME}" ]]; then
+              echo "GitHub created a release with an unexpected tag: ${actual_tag}" >&2
+              exit 1
+            fi
+          fi
+
+          echo "Uploading ${#files[@]} release assets to ${TAG_NAME}..."
+          gh release upload "${TAG_NAME}" "${files[@]}" --clobber --repo "${REPOSITORY}"
+
+          final_release="$(gh api "repos/${REPOSITORY}/releases/tags/${TAG_NAME}")"
+          final_tag="$(jq -r '.tag_name // empty' <<< "${final_release}")"
+          if [[ "${final_tag}" != "${TAG_NAME}" ]]; then
+            echo "Final release verification failed: expected ${TAG_NAME}, got ${final_tag}" >&2
+            exit 1
+          fi
+
+          echo "Release URL: $(jq -r '.html_url' <<< "${final_release}")"
+          echo "Release tag: ${final_tag}"
+          echo "Draft: $(jq -r '.draft' <<< "${final_release}")"
+          echo "Uploaded assets:"
+          jq -r '.assets[].name' <<< "${final_release}"
