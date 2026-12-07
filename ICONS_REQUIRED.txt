@@ -1,0 +1,7 @@
+Prima di avviare GitHub Actions, copia nella radice di questo repository le tre icone originali create da te:
+
+  icon.png
+  icon.ico
+  icon.icns
+
+La workflow verifica che tutti e tre i file esistano e non siano vuoti. Non sono inclusi in questo archivio perché non erano presenti tra i file ricevuti in questa conversazione.

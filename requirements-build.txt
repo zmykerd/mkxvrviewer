@@ -1,0 +1,12 @@
+# Python 3.12+ richiesto da PyAV 19.
+# Qt fissato alla linea 6.11: include QtMultimedia tramite PySide6-Addons
+# ed evita che una futura major/minor Qt cambi la matrice di piattaforme.
+PySide6==6.11.3
+PySide6-Addons==6.11.3
+
+opencv-python-headless>=4.13,<5
+numpy>=2,<3
+av==19.0.2
+keyring>=25.7,<26
+cryptography>=44,<47
+pyinstaller==6.22.3
