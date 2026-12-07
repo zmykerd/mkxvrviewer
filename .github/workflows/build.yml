@@ -254,7 +254,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Release tag selected: $tag"
 
-      - name: Create or locate the exact GitHub Release
+      - name: Get or create release using GitHub REST API
         id: ensure-release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -263,54 +263,164 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh api "repos/${REPOSITORY}/git/ref/tags/${TAG_NAME}" >/dev/null
+          api="https://api.github.com"
+          headers=(
+            -H "Accept: application/vnd.github+json"
+            -H "Authorization: Bearer ${GH_TOKEN}"
+            -H "X-GitHub-Api-Version: 2022-11-28"
+          )
 
-          if release_json="$(gh api "repos/${REPOSITORY}/releases/tags/${TAG_NAME}" 2>/dev/null)"; then
-            actual_tag="$(jq -r '.tag_name // empty' <<< "$release_json")"
-            if [[ "$actual_tag" != "$TAG_NAME" ]]; then
-              echo "Release tag mismatch: expected $TAG_NAME, received $actual_tag" >&2
+          release_json="release.json"
+          http_status="$(curl --silent --show-error \
+            --output "$release_json" \
+            --write-out '%{http_code}' \
+            "${headers[@]}" \
+            "$api/repos/${REPOSITORY}/releases/tags/${TAG_NAME}")"
+
+          if [[ "$http_status" == "200" ]]; then
+            echo "Found existing release for ${TAG_NAME}; its published/draft state will be preserved."
+          elif [[ "$http_status" == "404" ]]; then
+            echo "No release exists for ${TAG_NAME}; creating a draft release."
+            payload="$(jq -n \
+              --arg tag "$TAG_NAME" \
+              --arg name "XVR Viewer ${TAG_NAME}" \
+              '{tag_name: $tag, name: $name, draft: true, generate_release_notes: true}')"
+            http_status="$(curl --silent --show-error \
+              --output "$release_json" \
+              --write-out '%{http_code}' \
+              --request POST \
+              "${headers[@]}" \
+              -H 'Content-Type: application/json' \
+              --data "$payload" \
+              "$api/repos/${REPOSITORY}/releases")"
+            if [[ "$http_status" != "201" ]]; then
+              echo "GitHub could not create release ${TAG_NAME} (HTTP ${http_status}). Response:" >&2
+              cat "$release_json" >&2
               exit 1
             fi
-            echo "Found existing release for $TAG_NAME; preserving its current draft/published state."
           else
-            echo "No release exists for $TAG_NAME; creating a draft attached to the existing Git tag."
-            release_json="$(gh api --method POST "repos/${REPOSITORY}/releases" \
-              -f "tag_name=${TAG_NAME}" \
-              -f "name=XVR Viewer ${TAG_NAME}" \
-              -F draft=true \
-              -F generate_release_notes=true)"
-            actual_tag="$(jq -r '.tag_name // empty' <<< "$release_json")"
-            if [[ "$actual_tag" != "$TAG_NAME" ]]; then
-              echo "GitHub returned an unexpected release tag: $actual_tag" >&2
-              exit 1
-            fi
+            echo "GitHub release lookup failed (HTTP ${http_status}). Response:" >&2
+            cat "$release_json" >&2
+            exit 1
           fi
 
-          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          actual_tag="$(jq -r '.tag_name // empty' "$release_json")"
+          release_id="$(jq -r '.id // empty' "$release_json")"
+          upload_url="$(jq -r '.upload_url // empty | sub("\\{.*$"; "")' "$release_json")"
+          if [[ "$actual_tag" != "$TAG_NAME" || -z "$release_id" || -z "$upload_url" ]]; then
+            echo "GitHub returned an incomplete or mismatched release object." >&2
+            jq '{tag_name, id, upload_url, html_url}' "$release_json" >&2
+            exit 1
+          fi
 
-      - name: Upload all ten release assets
+          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
+          echo "upload_url=${upload_url}" >> "$GITHUB_OUTPUT"
+          echo "release_url=$(jq -r '.html_url' "$release_json")" >> "$GITHUB_OUTPUT"
+          echo "Resolved release ${actual_tag} (ID ${release_id})."
+
+      - name: Upload all ten release assets through REST API
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.ensure-release.outputs.tag }}
           REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ steps.ensure-release.outputs.release_id }}
+          UPLOAD_URL: ${{ steps.ensure-release.outputs.upload_url }}
         shell: bash
         run: |
           set -euo pipefail
+          api="https://api.github.com"
+          headers=(
+            -H "Accept: application/vnd.github+json"
+            -H "Authorization: Bearer ${GH_TOKEN}"
+            -H "X-GitHub-Api-Version: 2022-11-28"
+          )
+
+          # Read the current asset list once. Existing assets with matching names
+          # are deleted before upload so this step can be safely re-run.
+          release_json="release-before-upload.json"
+          status="$(curl --silent --show-error \
+            --output "$release_json" \
+            --write-out '%{http_code}' \
+            "${headers[@]}" \
+            "$api/repos/${REPOSITORY}/releases/${RELEASE_ID}")"
+          if [[ "$status" != "200" ]]; then
+            echo "Cannot read release ${RELEASE_ID} before upload (HTTP ${status})." >&2
+            cat "$release_json" >&2
+            exit 1
+          fi
+
+          shopt -s nullglob
           files=(release-assets/*)
-          gh release upload "$TAG_NAME" "${files[@]}" --clobber --repo "$REPOSITORY"
+          if (( ${#files[@]} != 10 )); then
+            echo "Expected 10 release files, found ${#files[@]}." >&2
+            printf '%s\n' "${files[@]}" >&2
+            exit 1
+          fi
+
+          for file in "${files[@]}"; do
+            asset_name="$(basename "$file")"
+            existing_id="$(jq -r --arg name "$asset_name" \
+              '.assets[]? | select(.name == $name) | .id' "$release_json" | head -n 1)"
+            if [[ -n "$existing_id" ]]; then
+              echo "Replacing existing asset: ${asset_name} (ID ${existing_id})."
+              delete_status="$(curl --silent --show-error \
+                --output delete-response.json \
+                --write-out '%{http_code}' \
+                --request DELETE \
+                "${headers[@]}" \
+                "$api/repos/${REPOSITORY}/releases/assets/${existing_id}")"
+              if [[ "$delete_status" != "204" ]]; then
+                echo "Could not delete old asset ${asset_name} (HTTP ${delete_status})." >&2
+                cat delete-response.json >&2
+                exit 1
+              fi
+            fi
+
+            encoded_name="$(jq -rn --arg name "$asset_name" '$name | @uri')"
+            content_type='application/octet-stream'
+            response_file="upload-response.json"
+            upload_status="$(curl --silent --show-error --location \
+              --output "$response_file" \
+              --write-out '%{http_code}' \
+              --request POST \
+              "${headers[@]}" \
+              -H "Content-Type: ${content_type}" \
+              --data-binary "@${file}" \
+              "${UPLOAD_URL}?name=${encoded_name}")"
+            if [[ "$upload_status" != "201" ]]; then
+              echo "Upload failed for ${asset_name} (HTTP ${upload_status}). Response:" >&2
+              cat "$response_file" >&2
+              exit 1
+            fi
+            echo "Uploaded ${asset_name} ($(jq -r '.size // 0' "$response_file") bytes)."
+          done
 
       - name: Verify release tag and every uploaded asset
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.ensure-release.outputs.tag }}
+          TAG_NAME: ${{ steps.release.outputs.tag }}
           REPOSITORY: ${{ github.repository }}
+          EXPECTED_RELEASE_URL: ${{ steps.ensure-release.outputs.release_url }}
         shell: bash
         run: |
           set -euo pipefail
-          release_json="$(gh api "repos/${REPOSITORY}/releases/tags/${TAG_NAME}")"
-          actual_tag="$(jq -r '.tag_name // empty' <<< "$release_json")"
+          api="https://api.github.com"
+          release_json="release-after-upload.json"
+          http_status="$(curl --silent --show-error \
+            --output "$release_json" \
+            --write-out '%{http_code}' \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            "$api/repos/${REPOSITORY}/releases/tags/${TAG_NAME}")"
+          if [[ "$http_status" != "200" ]]; then
+            echo "Final release lookup failed for ${TAG_NAME} (HTTP ${http_status})." >&2
+            cat "$release_json" >&2
+            exit 1
+          fi
+
+          actual_tag="$(jq -r '.tag_name // empty' "$release_json")"
           [[ "$actual_tag" == "$TAG_NAME" ]] || {
-            echo "Final release tag mismatch: expected $TAG_NAME, received $actual_tag" >&2
+            echo "Release tag mismatch: expected ${TAG_NAME}, received ${actual_tag}." >&2
             exit 1
           }
 
@@ -322,14 +432,14 @@ jobs:
             XVRViewer-macos-arm64.zip XVRViewer-macos-arm64.zip.sha256
           )
           for asset in "${expected[@]}"; do
-            jq -e --arg name "$asset" 'any(.assets[]; .name == $name)' <<< "$release_json" >/dev/null || {
-              echo "Release asset missing after upload: $asset" >&2
+            jq -e --arg name "$asset" 'any(.assets[]; .name == $name)' "$release_json" >/dev/null || {
+              echo "Release asset missing after upload: ${asset}" >&2
               exit 1
             }
           done
 
-          echo "Verified release: $(jq -r '.html_url' <<< "$release_json")"
-          echo "Tag: $actual_tag"
-          echo "Draft: $(jq -r '.draft' <<< "$release_json")"
+          echo "Verified release: $(jq -r '.html_url' "$release_json")"
+          echo "Tag: ${actual_tag}"
+          echo "Draft: $(jq -r '.draft' "$release_json")"
           echo 'All ten release assets are present:'
-          jq -r '.assets[].name' <<< "$release_json"
+          jq -r '.assets[].name' "$release_json"
