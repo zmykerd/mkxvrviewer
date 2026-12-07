@@ -82,7 +82,7 @@ os.environ["OPENCV_VIDEOIO_DEBUG"] = "0"
 import av  # noqa: E402
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
-from PySide6.QtCore import QIODevice, QObject, QSettings, Qt, QThread, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QEvent, QIODevice, QObject, QPointF, QSettings, Qt, QThread, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QAction, QIcon, QImage, QKeySequence, QPixmap  # noqa: E402
 from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices, QtAudio  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
@@ -1098,6 +1098,22 @@ class VideoTile(QLabel):
         self._audio_enabled = True
         self._audio_track_present = False
 
+        # Touch input state: tap recognition, single-finger pan and two-finger pinch.
+        self._touch_mode: str | None = None
+        self._touch_start_pos: QPointF | None = None
+        self._touch_last_pos: QPointF | None = None
+        self._touch_moved = False
+        self._touch_last_tap_at = 0.0
+        self._touch_last_tap_pos: QPointF | None = None
+        self._touch_double_tap_interval = max(
+            0.30, min(0.70, QApplication.doubleClickInterval() / 1000.0)
+        )
+        self._touch_pinch_start_distance = 0.0
+        self._touch_pinch_start_zoom = 1.0
+        self._touch_move_threshold = 10.0
+        self._touch_double_tap_distance = 48.0
+
+        self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumSize(160, 90)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -1331,6 +1347,151 @@ class VideoTile(QLabel):
         else:
             self.unsetCursor()
 
+    def _pan_by_pixels(self, dx: float, dy: float) -> None:
+        if self._frame is None or self._zoom <= 1.001:
+            return
+        tw, th = self._content_size()
+        _, _, crop_w, crop_h = self._crop_rect()
+        self._center_x -= float(dx) * crop_w / max(1, tw)
+        self._center_y -= float(dy) * crop_h / max(1, th)
+        self._clamp_center(crop_w, crop_h)
+        self._render_frame()
+
+    @staticmethod
+    def _touch_distance(first: QPointF, second: QPointF) -> float:
+        dx = first.x() - second.x()
+        dy = first.y() - second.y()
+        return (dx * dx + dy * dy) ** 0.5
+
+    @staticmethod
+    def _touch_center(first: QPointF, second: QPointF) -> QPointF:
+        return QPointF((first.x() + second.x()) / 2.0,
+                       (first.y() + second.y()) / 2.0)
+
+    def _begin_touch_pinch(self, points) -> None:
+        first, second = points[0].position(), points[1].position()
+        self._touch_mode = "pinch"
+        self._touch_moved = True
+        self._touch_pinch_start_distance = max(1.0, self._touch_distance(first, second))
+        self._touch_pinch_start_zoom = self._zoom
+        self._touch_last_tap_at = 0.0
+        self._dragging = False
+        self._update_zoom_cursor()
+
+    def _apply_touch_pinch(self, points) -> None:
+        if len(points) < 2 or self._touch_pinch_start_distance <= 0.0:
+            return
+        first, second = points[0].position(), points[1].position()
+        distance = self._touch_distance(first, second)
+        target_zoom = self._touch_pinch_start_zoom * (
+            distance / self._touch_pinch_start_distance
+        )
+        target_zoom = min(8.0, max(1.0, target_zoom))
+        self._set_zoom_at(target_zoom, self._touch_center(first, second))
+
+    def _register_touch_tap(self, position: QPointF) -> None:
+        now = time.monotonic()
+        previous = self._touch_last_tap_pos
+        is_double_tap = (
+            previous is not None
+            and now - self._touch_last_tap_at <= self._touch_double_tap_interval
+            and self._touch_distance(previous, position) <= self._touch_double_tap_distance
+        )
+        if is_double_tap:
+            self._touch_last_tap_at = 0.0
+            self._touch_last_tap_pos = None
+            self.doubleClicked.emit(self.idx)
+            return
+        self._touch_last_tap_at = now
+        self._touch_last_tap_pos = QPointF(position)
+
+    def _handle_touch_event(self, event) -> bool:
+        event_type = event.type()
+        points = list(event.points())
+
+        if event_type == QEvent.Type.TouchCancel:
+            self._touch_mode = None
+            self._touch_start_pos = None
+            self._touch_last_pos = None
+            self._touch_pinch_start_distance = 0.0
+            self._dragging = False
+            self._last_pan_pos = None
+            self._update_zoom_cursor()
+            event.accept()
+            return True
+
+        if event_type == QEvent.Type.TouchBegin:
+            if len(points) >= 2:
+                self._begin_touch_pinch(points)
+            elif points:
+                position = QPointF(points[0].position())
+                self._touch_mode = "single"
+                self._touch_start_pos = position
+                self._touch_last_pos = position
+                self._touch_moved = False
+                self._dragging = False
+                self._last_pan_pos = None
+            event.accept()
+            return True
+
+        if event_type == QEvent.Type.TouchUpdate:
+            if len(points) >= 2:
+                if self._touch_mode != "pinch":
+                    self._begin_touch_pinch(points)
+                self._apply_touch_pinch(points)
+            elif points:
+                position = QPointF(points[0].position())
+                if self._touch_mode == "pinch":
+                    # Continue as a one-finger pan after one finger leaves a pinch.
+                    self._touch_mode = "single"
+                    self._touch_start_pos = position
+                    self._touch_last_pos = position
+                    self._touch_moved = True
+                    self._dragging = self._zoom > 1.001
+                elif self._touch_mode == "single" and self._touch_last_pos is not None:
+                    start = (self._touch_start_pos if self._touch_start_pos is not None
+                             else self._touch_last_pos)
+                    if self._touch_distance(start, position) >= self._touch_move_threshold:
+                        self._touch_moved = True
+                    if self._zoom > 1.001:
+                        last = self._touch_last_pos
+                        dx = position.x() - last.x()
+                        dy = position.y() - last.y()
+                        if abs(dx) + abs(dy) > 0.0:
+                            self._dragging = True
+                            self._pan_by_pixels(dx, dy)
+                            self._update_zoom_cursor()
+                    self._touch_last_pos = position
+            event.accept()
+            return True
+
+        if event_type == QEvent.Type.TouchEnd:
+            if self._touch_mode == "single" and not self._touch_moved:
+                position = (QPointF(points[0].position()) if points
+                            else self._touch_last_pos)
+                if position is not None:
+                    self._register_touch_tap(position)
+            self._touch_mode = None
+            self._touch_start_pos = None
+            self._touch_last_pos = None
+            self._touch_pinch_start_distance = 0.0
+            self._dragging = False
+            self._update_zoom_cursor()
+            event.accept()
+            return True
+
+        return False
+
+    def event(self, event) -> bool:
+        if event.type() in (
+            QEvent.Type.TouchBegin,
+            QEvent.Type.TouchUpdate,
+            QEvent.Type.TouchEnd,
+            QEvent.Type.TouchCancel,
+        ):
+            return self._handle_touch_event(event)
+        return super().event(event)
+
     def wheelEvent(self, event) -> None:
         if self._frame is None:
             event.ignore()
@@ -1360,12 +1521,7 @@ class VideoTile(QLabel):
             px, py = float(event.position().x()), float(event.position().y())
             dx, dy = px - self._last_pan_pos[0], py - self._last_pan_pos[1]
             self._last_pan_pos = (px, py)
-            tw, th = self._content_size()
-            _, _, crop_w, crop_h = self._crop_rect()
-            self._center_x -= dx * crop_w / max(1, tw)
-            self._center_y -= dy * crop_h / max(1, th)
-            self._clamp_center(crop_w, crop_h)
-            self._render_frame()
+            self._pan_by_pixels(dx, dy)
             event.accept()
             return
         super().mouseMoveEvent(event)

@@ -22,6 +22,8 @@ fi
   libdbus-1-3 \
   libxkbcommon0 \
   libxkbcommon-x11-0 \
-  libxcb-cursor0
+  libxcb-cursor0 \
+  libpulse0 \
+  libpulse-mainloop-glib0
 
 echo "Dipendenze native XVR Viewer installate."
