@@ -15,6 +15,11 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag versione da usare per allegare i pacchetti (es. v1.0.0). Lascia vuoto per eseguire solo le build."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -128,8 +133,11 @@ jobs:
           retention-days: 30
 
   publish-release:
-    name: Prepare draft GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Attach packages to GitHub Release
+    if: >-
+      (github.event_name == 'create' && github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v')) ||
+      (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) ||
+      (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_tag, 'v'))
     needs: build
     runs-on: ubuntu-22.04
     permissions:
@@ -141,32 +149,84 @@ jobs:
           pattern: XVRViewer-*
           path: release-assets
           merge-multiple: true
-      - name: Create or update draft GitHub Release
+      - name: Create or update GitHub Release and upload all packages
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ github.event_name == 'create' && github.event.ref || (github.event_name == 'workflow_dispatch' && inputs.release_tag) || github.ref_name }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(release-assets/*)
-          if (( ${#files[@]} == 0 )); then
-            echo 'No release packages were downloaded.' >&2
+
+          if [[ -z "${TAG_NAME}" || "${TAG_NAME}" != v* ]]; then
+            echo "Invalid or missing release tag: '${TAG_NAME}'" >&2
             exit 1
           fi
-          if gh release view "$TAG_NAME" --repo "$REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$TAG_NAME" \
-              --draft \
-              --title "XVR Viewer $TAG_NAME" \
-              --repo "$REPOSITORY"
-            gh release upload "$TAG_NAME" "${files[@]}" --clobber --repo "$REPOSITORY"
-          else
-            gh release create "$TAG_NAME" "${files[@]}" \
-              --draft \
-              --verify-tag \
-              --title "XVR Viewer $TAG_NAME" \
-              --generate-notes \
-              --repo "$REPOSITORY"
+
+          files=(release-assets/*)
+          if (( ${#files[@]} != 10 )); then
+            echo "Expected 10 release files (5 archives + 5 SHA-256 files), found ${#files[@]}." >&2
+            printf '%s\n' "${files[@]}" >&2
+            exit 1
           fi
-###
+
+          expected=(
+            XVRViewer-linux-x86_64.tar.gz
+            XVRViewer-linux-arm64.tar.gz
+            XVRViewer-windows-x86_64.zip
+            XVRViewer-macos-x86_64.zip
+            XVRViewer-macos-arm64.zip
+          )
+          for archive in "${expected[@]}"; do
+            [[ -f "release-assets/${archive}" ]] || {
+              echo "Missing release archive: ${archive}" >&2
+              exit 1
+            }
+            [[ -f "release-assets/${archive}.sha256" ]] || {
+              echo "Missing checksum: ${archive}.sha256" >&2
+              exit 1
+            }
+          done
+
+          echo "Validating remote Git tag: ${TAG_NAME}"
+          gh api "repos/${REPOSITORY}/git/ref/tags/${TAG_NAME}" >/dev/null
+
+          # Query the release through REST to avoid gh release create's
+          # misleading untagged-* URL output for some draft-release versions.
+          if release_json="$(gh api "repos/${REPOSITORY}/releases/tags/${TAG_NAME}" 2>/dev/null)"; then
+            actual_tag="$(jq -r '.tag_name // empty' <<< "${release_json}")"
+            if [[ "${actual_tag}" != "${TAG_NAME}" ]]; then
+              echo "Release tag mismatch: expected ${TAG_NAME}, got ${actual_tag}" >&2
+              exit 1
+            fi
+            echo "Existing release found for ${TAG_NAME}; its current draft/published state will be preserved."
+          else
+            echo "No release exists for ${TAG_NAME}; creating a draft release."
+            release_json="$(gh api --method POST "repos/${REPOSITORY}/releases" \
+              -f "tag_name=${TAG_NAME}" \
+              -f "name=XVR Viewer ${TAG_NAME}" \
+              -F draft=true \
+              -F generate_release_notes=true)"
+            actual_tag="$(jq -r '.tag_name // empty' <<< "${release_json}")"
+            if [[ "${actual_tag}" != "${TAG_NAME}" ]]; then
+              echo "GitHub created a release with an unexpected tag: ${actual_tag}" >&2
+              exit 1
+            fi
+          fi
+
+          echo "Uploading ${#files[@]} release assets to ${TAG_NAME}..."
+          gh release upload "${TAG_NAME}" "${files[@]}" --clobber --repo "${REPOSITORY}"
+
+          final_release="$(gh api "repos/${REPOSITORY}/releases/tags/${TAG_NAME}")"
+          final_tag="$(jq -r '.tag_name // empty' <<< "${final_release}")"
+          if [[ "${final_tag}" != "${TAG_NAME}" ]]; then
+            echo "Final release verification failed: expected ${TAG_NAME}, got ${final_tag}" >&2
+            exit 1
+          fi
+
+          echo "Release URL: $(jq -r '.html_url' <<< "${final_release}")"
+          echo "Release tag: ${final_tag}"
+          echo "Draft: $(jq -r '.draft' <<< "${final_release}")"
+          echo "Uploaded assets:"
+          jq -r '.assets[].name' <<< "${final_release}"
