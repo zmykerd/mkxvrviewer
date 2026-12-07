@@ -1,3 +1,6 @@
+<img width="1278" height="587" alt="Schermata_20261207_184940" src="https://github.com/user-attachments/assets/aec67d99-f10d-4eff-a2bc-e01a613fa64c" />
+
+
 # XVR Viewer
 
 Visualizzatore desktop multipiattaforma per DVR/XVR RTSP, sviluppato in Python con PySide6, OpenCV e PyAV.
@@ -141,6 +144,9 @@ Il salvataggio della password è **facoltativo**. Quando è selezionato, il prog
 La chiave viene cercata prima nel portachiavi nativo (Windows Credential Locker, macOS Keychain o Secret Service/KWallet). Se non è disponibile un backend nativo accettato, viene usata una chiave derivata da identificatori locali dell'utente/macchina con PBKDF2-HMAC-SHA256 e salt casuale. Il fallback evita il salvataggio in chiaro e normalmente rende il file non trasferibile su un altro computer, ma **non equivale a una chiave custodita in un hardware/OS keystore**: un utente locale con accesso al profilo e conoscenze tecniche può ricavare gli identificatori di macchina. Proteggere quindi anche l'account del sistema operativo e la cartella dell'applicazione.
 
 La cancellazione di `.pass.txt` rimuove il salvataggio e fa richiedere nuovamente la password. Non pubblicare né committare questo file. È incluso in `.gitignore`.
+
+<img width="1273" height="760" alt="Schermata_20261207_185005" src="https://github.com/user-attachments/assets/e94c8cd1-ed17-42e1-92e1-af13c50fb03b" />
+
 
 ## Rete e compatibilità RTSP
 
