@@ -29,11 +29,11 @@ python -m pip install -r requirements-build.txt
 
 ## Icone richieste
 
-Mettere nella radice del progetto le tre icone, con questi nomi esatti:
+Mettere nella radice del progetto le risorse icona disponibili, con questi nomi:
 
-- `icon.png`: risorsa runtime Qt (inclusa con `--add-data`); viene usata da tutte le build per l'icona della finestra.
-- `icon.ico`: icona nativa dell'eseguibile Windows.
-- `icon.icns`: icona nativa del bundle macOS.
+- `icon.png`: risorsa runtime Qt (inclusa con `--add-data`); richiesta per tutte le build.
+- `icon.ico`: icona nativa dell'eseguibile Windows; richiesta su Windows.
+- `icon.icns`: icona nativa macOS opzionale. Pillow la normalizza; se non è leggibile o manca, viene generata da `icon.png`.
 
 Su Linux il formato ELF non offre un'icona incorporata portabile: l'icona della finestra Qt viene caricata da `icon.png` incluso nel bundle. La stringa `ICON_B64` originale resta invariata come fallback.
 
@@ -113,4 +113,33 @@ Il file `.pass.txt` è un dato utente esterno all'eseguibile e non deve essere d
 
 ## GitHub Actions
 
-La workflow `.github/workflows/build.yml` esegue build native per Linux x86-64 e ARM64, Windows x86-64, macOS Intel e macOS Apple Silicon. Richiede che `icon.png`, `icon.ico` e `icon.icns` siano presenti nella radice del repository. Su push dei tag `v*` crea anche una GitHub Release con i pacchetti e i checksum SHA-256. Consultare il README per i dettagli e i comandi Git.
+La workflow `.github/workflows/build.yml` esegue build native per Linux x86-64 e ARM64, Windows x86-64, macOS Intel e macOS Apple Silicon. Richiede `icon.png` su tutti i runner e `icon.ico` sul runner Windows; `icon.icns` è facoltativa perché può essere generata da `icon.png`. Su push dei tag `v*` crea o aggiorna una bozza di GitHub Release con i pacchetti e i checksum SHA-256, da pubblicare manualmente dopo la revisione. Consultare il README per i dettagli e i comandi Git.
+
+## Requisiti nativi Linux (build e runtime)
+
+Su Debian/Ubuntu installare le librerie di sistema usate dai backend Qt/OpenCV,
+in particolare `libEGL.so.1` fornita dal pacchetto `libegl1`:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libegl1 libgl1 libopengl0 libglib2.0-0 libdbus-1-3 \
+  libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0
+```
+
+La workflow GitHub Actions installa automaticamente questi pacchetti nei runner Linux.
+Le librerie di sistema fondamentali non vengono incluse nel file onefile; devono essere
+presenti anche sul sistema Linux di destinazione.
+
+## Normalizzazione icona macOS
+
+Pillow è una dipendenza di build. Su macOS il builder verifica/normalizza l'icona e
+genera una vera risorsa ICNS a partire da `icon.icns` oppure da `icon.png`; se il file ha un'estensione
+ICNS ma un contenuto immagine diverso, usa `icon.png` come fallback. In questo modo
+PyInstaller riceve sempre un file con firma ICNS valida.
+
+## Draft GitHub Release
+
+Un push di un tag `v*` avvia la matrice di build e, se tutti i target terminano,
+crea o aggiorna una **bozza** di GitHub Release con gli archivi e i checksum SHA-256.
+La release non viene pubblicata automaticamente: va revisionata e pubblicata dalla
+sezione Releases del repository.
