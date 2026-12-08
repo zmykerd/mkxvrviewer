@@ -1,0 +1,148 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "XVR Viewer dependency snapshot 2026-12-08",
+  "documentNamespace": "https://github.com/zmykerd/mkxvrviewer/spdx/2026-12-08/build-snapshot",
+  "creationInfo": {
+    "creators": [
+      "Tool: XVRViewer-Licensing-Pack"
+    ],
+    "created": "2026-12-08T00:00:00Z",
+    "comment": "Snapshot based on requirements-build.txt and versions reported in the latest successful CI log. Native transitive payloads have not been exhaustively scanned; several conclusions remain NOASSERTION."
+  },
+  "packages": [
+    {
+      "name": "PySide6",
+      "SPDXID": "SPDXRef-Package-1",
+      "versionInfo": "6.11.3",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Runtime Qt for Python alias package; exact Qt module licenses and relinking requirements must be reviewed."
+    },
+    {
+      "name": "PySide6-Addons",
+      "SPDXID": "SPDXRef-Package-2",
+      "versionInfo": "6.11.3",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Runtime Qt add-on modules including QtMultimedia; inspect Qt module and third-party notices."
+    },
+    {
+      "name": "PySide6-Essentials",
+      "SPDXID": "SPDXRef-Package-3",
+      "versionInfo": "6.11.3",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Transitive runtime dependency; verify exact metadata."
+    },
+    {
+      "name": "shiboken6",
+      "SPDXID": "SPDXRef-Package-4",
+      "versionInfo": "6.11.3",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Transitive runtime dependency; verify exact metadata."
+    },
+    {
+      "name": "opencv-python-headless",
+      "SPDXID": "SPDXRef-Package-5",
+      "versionInfo": "4.14.0.94",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Python wrapper MIT, OpenCV Apache-2.0, FFmpeg and other binary third-party notices; include exact LICENSE-3RD-PARTY.txt."
+    },
+    {
+      "name": "numpy",
+      "SPDXID": "SPDXRef-Package-6",
+      "versionInfo": "2.5.5",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Wheel may also bundle OpenBLAS and libgfortran; platform-specific."
+    },
+    {
+      "name": "av",
+      "SPDXID": "SPDXRef-Package-7",
+      "versionInfo": "19.0.2",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Python binding source license only; bundled FFmpeg libraries require separate review, potential GPL components."
+    },
+    {
+      "name": "cryptography",
+      "SPDXID": "SPDXRef-Package-8",
+      "versionInfo": "46.0.7",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "Apache-2.0 OR BSD-3-Clause",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Wheel/native OpenSSL payload should be verified per target."
+    },
+    {
+      "name": "keyring",
+      "SPDXID": "SPDXRef-Package-9",
+      "versionInfo": "25.7.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Platform-specific transitive backend packages must be recorded."
+    },
+    {
+      "name": "Pillow",
+      "SPDXID": "SPDXRef-Package-10",
+      "versionInfo": "12.3.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT-CMU",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Build-only dependency for icon processing."
+    },
+    {
+      "name": "PyInstaller",
+      "SPDXID": "SPDXRef-Package-11",
+      "versionInfo": "6.22.3",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "GPL-2.0-or-later WITH PyInstaller-exception",
+      "copyrightText": "NOASSERTION",
+      "primaryPackagePurpose": "APPLICATION",
+      "sourceInfo": "Build-only; PyInstaller's exception permits bundling applications subject to their own dependency licenses."
+    }
+  ]
+}
